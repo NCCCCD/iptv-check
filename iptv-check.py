@@ -9,6 +9,8 @@
      python iptv-check.py --update <仓库-m3u-url> --push            # 仅更新合并并推送
 """
 
+from __future__ import annotations
+
 import argparse
 import concurrent.futures
 import dataclasses
@@ -19,6 +21,7 @@ import re
 import socket
 import struct
 import sys
+from datetime import datetime, timedelta, timezone
 import time
 import urllib.error
 import urllib.parse
@@ -1314,6 +1317,18 @@ def push_to_github_api(token: str, repo: str, path: str, content: str,
 # CLI
 # ---------------------------------------------------------------------------
 
+TZ_BEIJING = timezone(timedelta(hours=8))
+ROUTE_WATCHDOG_CMD = 'ssh root@10.10.2.6 "/usr/bin/iptv-route-watchdog.sh"'
+
+
+def build_diagnose_playseek(now: datetime | None = None) -> str:
+    """按北京时间（UTC+8）生成回放探针时间窗：当前时间前 2 小时到前 1 小时。"""
+    current = (now or datetime.now(TZ_BEIJING)).astimezone(TZ_BEIJING)
+    start = current - timedelta(hours=2)
+    end = current - timedelta(hours=1)
+    return f"{start.strftime('%Y%m%d%H%M%S')}-{end.strftime('%Y%m%d%H%M%S')}"
+
+
 def diagnose_proxy(proxy_url: str) -> bool:
     """启动诊断：检查 rtp2httpd 是否正常、网络路由是否通。"""
     if not proxy_url:
@@ -1382,8 +1397,12 @@ def main(argv: list[str] | None = None) -> int:
         print("=" * 50)
 
         # 1. 代理连通性
-        ok = diagnose_proxy(_proxy)
-        print(f"  {'✅' if ok else '❌'} rtp2httpd {_proxy}/playlist.m3u")
+        if not _proxy:
+            ok = False
+            print("  ❌ rtp2httpd 未配置 PROXY_URL")
+        else:
+            ok = diagnose_proxy(_proxy)
+            print(f"  {'✅' if ok else '❌'} rtp2httpd {_proxy}/playlist.m3u")
 
         # 2. 抓一个频道的 catchup 端点（CCTV1）
         if ok:
@@ -1396,18 +1415,19 @@ def main(argv: list[str] | None = None) -> int:
                         m = re.search(r'catchup-source="([^"]+)"', line)
                         if m:
                             base = m.group(1).split('?')[0]
-                            test_url = base + '?playseek=20000101000000-20000101010000'
+                            playseek = build_diagnose_playseek()
+                            test_url = f"{base}?playseek={playseek}"
                             try:
                                 with urllib.request.urlopen(test_url, timeout=5) as cr:
                                     code = cr.status
                                 if code == 200:
-                                    print(f"  ✅ catchup 端点正常 (HTTP {code})")
+                                    print(f"  ✅ catchup 端点正常 (HTTP {code}, playseek={playseek})")
                                 else:
-                                    print(f"  ⚠️ catchup 端点响应 {code}")
+                                    print(f"  ⚠️ catchup 端点响应 {code} (playseek={playseek})")
                             except urllib.error.HTTPError as he:
                                 if he.code == 503:
-                                    print(f"  ❌ rtp2httpd 返回 503 → OpenWrt 路由可能丢失")
-                                    print(f"     修复: ssh root@10.10.2.6 \"route add -net 182.139.0.0 netmask 255.255.0.0 gw 10.187.224.1\"")
+                                    print("  ❌ rtp2httpd 返回 503 → OpenWrt 路由或 SNAT 可能丢失")
+                                    print(f"     修复: {ROUTE_WATCHDOG_CMD}（动态读取 DHCP 最新网关并恢复路由/SNAT）")
                                 else:
                                     print(f"  ⚠️ catchup 端点 HTTP {he.code}")
                             except Exception as e2:
@@ -1577,12 +1597,10 @@ def main(argv: list[str] | None = None) -> int:
             unreachable.append(host)
     if unreachable:
         print(f"\n⚠️ RTSP 路由不可达: {', '.join(unreachable)}")
-        print("   iStoreOS 可能丢了 `182.139.0.0/16` 路由，执行:")
-        print("   route add -net 182.139.0.0 netmask 255.255.0.0 gw 10.187.224.1")
-        print("   修复后添加 `/etc/rc.local` 持久化")
+        print("   OpenWrt 可能丢了回放路由或 SNAT，请在宿主机/Mac 执行动态网关保活脚本:")
+        print(f"   {ROUTE_WATCHDOG_CMD}")
 
     # 解析 RTSP 重定向（仅 catchup-source 为 RTSP 的频道）
-    proxy_url = os.environ.get('PROXY_URL', '')
     resolve_entries = [e for e in new_entries if e.catchup_source and e.catchup_source.startswith('rtsp://')]
     if resolve_entries:
         print(f"\n解析 RTSP 重定向 ({len(resolve_entries)} 条)...")
